@@ -4,6 +4,7 @@ import { supabase } from './supabase.js';
 import LogoSVG from './LogoSVG.jsx';
 import usePrices from './hooks/usePrices.js';
 import { buildKpPdf, buildKpPdfBlob, calcItem } from './kpPdf.js';
+import { IS_PHP } from './config.js';
 import './index.css';
 
 // Авто-высота для iframe: сообщаем родительскому сайту при изменении размера
@@ -51,8 +52,8 @@ export default function App() {
   const [dragOver, setDragOver] = useState(false);
 
   const MAX_FILES = 10;
-  const MAX_FILE_SIZE = 20 * 1024 * 1024; // 20 МБ на один файл
-  const MAX_TOTAL_SIZE = 20 * 1024 * 1024; // 20 МБ суммарно (лимит Mail.ru на вложения в письме)
+  const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10 МБ на один файл
+  const MAX_TOTAL_SIZE = 10 * 1024 * 1024; // 10 МБ суммарно — столько же влезает в письмо менеджеру
   // Документы — проверяем по расширению. Изображения — пропускаем все по MIME-типу
   // (jpg/jpeg/png/heic/jfif/webp/bmp/tiff и т.п. с телефонов и мессенджеров).
   const ALLOWED_EXTS = ['pdf', 'dwg', 'dxf', 'doc', 'docx', 'xls', 'xlsx', 'zip'];
@@ -130,7 +131,7 @@ export default function App() {
         continue;
       }
       if (file.size > MAX_FILE_SIZE) {
-        toast.error(`«${file.name}»: больше 20 МБ — уменьшите файл`);
+        toast.error(`«${file.name}»: больше 10 МБ — уменьшите файл`);
         continue;
       }
       if (attachments.length + filesToAdd.length >= MAX_FILES) {
@@ -139,7 +140,7 @@ export default function App() {
       }
       if (runningTotal + file.size > MAX_TOTAL_SIZE) {
         const usedMb = (runningTotal / 1024 / 1024).toFixed(1);
-        toast.error(`Превышен общий объём вложений (макс. 20 МБ, уже занято ${usedMb} МБ). Уменьшите размер файлов или удалите ненужные.`);
+        toast.error(`Превышен общий объём вложений (макс. 10 МБ, уже занято ${usedMb} МБ). Уменьшите размер файлов или удалите ненужные.`);
         break;
       }
       runningTotal += file.size;
@@ -280,8 +281,51 @@ export default function App() {
     return true;
   };
 
+  // PHP-хостинг (без Supabase/Vercel): файлы и КП уходят одним запросом
+  // на api/send-email.php. Ответ ждём — «Заявка принята» показываем только
+  // после реальной отправки письма.
+  const submitOrderPhp = async () => {
+    setSubmitting(true);
+    try {
+      const t = calculateTotal();
+      const kpBlob = await Promise.race([
+        buildKpPdfBlob({
+          items, clientName, clientPhone, clientCompany,
+          needsInstallation, needsDemolition,
+          deliveryDistance: Number(deliveryDistance) || 0,
+          priceMin: t.minRaw, priceMax: t.maxRaw,
+        }, prices),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('PDF timeout')), 15000)),
+      ]).catch((err) => {
+        console.warn('[submitOrderPhp] PDF skipped:', err?.message || err);
+        return null;
+      });
+
+      const fd = new FormData();
+      fd.append('client_name', clientName);
+      fd.append('client_phone', clientPhone);
+      fd.append('price_min', String(t.minRaw));
+      fd.append('price_max', String(t.maxRaw));
+      attachments.forEach((f) => fd.append('files[]', f, f.name));
+      if (kpBlob) fd.append('kp', kpBlob, 'KP.pdf');
+
+      const res = await fetch('api/send-email.php', { method: 'POST', body: fd });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) throw new Error(data.error || `Ошибка сервера (HTTP ${res.status})`);
+
+      setSuccessModal(true);
+      setAttachments([]);
+    } catch (err) {
+      console.error('Ошибка отправки заявки', err);
+      toast.error(err?.message || 'Не удалось отправить заявку. Попробуйте ещё раз');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const submitOrder = async () => {
     if (!validateOrder()) return;
+    if (IS_PHP) return submitOrderPhp();
     setSubmitting(true);
     const uploadedPaths = [];
     try {
@@ -392,25 +436,9 @@ export default function App() {
           console.warn('[submitOrder] KP upload failed:', e.message);
         }
       }
-      console.log('[submitOrder] inserting order at', Date.now() - t0, 'ms');
-
-      // 3) Создаём заявку с путями ко всем файлам
-      const { error } = await supabase.from('orders').insert({
-        client_name: clientName || null,
-        client_phone: clientPhone || null,
-        client_company: clientCompany || null,
-        items: items.map(({ id, ...rest }) => rest),
-        needs_installation: needsInstallation,
-        needs_demolition: needsDemolition,
-        delivery_distance: deliveryDistance || 0,
-        total_area: parseFloat(t.totalArea.toFixed(2)),
-        price_min: t.minRaw,
-        price_max: t.maxRaw,
-        attachments: uploadedAttachments,
-      });
-      if (error) throw error;
-
-      // Email отправляется ФОНОВО — не блокируем UI, заявка уже сохранена
+      // Заявка в базу НЕ пишется (дашборд отключён) — письмо менеджеру
+      // остаётся единственной записью заявки.
+      // Email отправляется ФОНОВО — не блокируем UI
       fetch('/api/send-email', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -553,15 +581,15 @@ export default function App() {
               <div className="dimensions">
                 <div className="form-group" style={{ flex: 1 }}>
                   <label className="label">Ширина (мм)</label>
-                  <input type="text" inputMode="numeric" className="input" value={item.width} onChange={(e) => updateItem(item.id, 'width', e.target.value === '' ? '' : Number(e.target.value))}/>
+                  <input type="text" inputMode="numeric" className="input" value={item.width} onChange={(e) => { const v = e.target.value; if (v === '' || /^\d+$/.test(v)) updateItem(item.id, 'width', v === '' ? '' : Number(v)); }}/>
                 </div>
                 <div className="form-group" style={{ flex: 1 }}>
                   <label className="label">Высота (мм)</label>
-                  <input type="text" inputMode="numeric" className="input" value={item.height} onChange={(e) => updateItem(item.id, 'height', e.target.value === '' ? '' : Number(e.target.value))}/>
+                  <input type="text" inputMode="numeric" className="input" value={item.height} onChange={(e) => { const v = e.target.value; if (v === '' || /^\d+$/.test(v)) updateItem(item.id, 'height', v === '' ? '' : Number(v)); }}/>
                 </div>
                 <div className="form-group" style={{ flex: 1 }}>
                   <label className="label">Кол-во (шт)</label>
-                  <input type="text" inputMode="numeric" className="input" value={item.count} onChange={(e) => updateItem(item.id, 'count', e.target.value === '' ? '' : Number(e.target.value))}/>
+                  <input type="text" inputMode="numeric" className="input" value={item.count} onChange={(e) => { const v = e.target.value; if (v === '' || /^\d+$/.test(v)) updateItem(item.id, 'count', v === '' ? '' : Number(v)); }}/>
                 </div>
               </div>
 
@@ -597,7 +625,7 @@ export default function App() {
                           className="input"
                           style={{ width: '64px', flexShrink: 0, padding: '0.3rem', textAlign: 'center' }}
                           value={item[`${opt.key}Qty`] ?? ''}
-                          onChange={(e) => updateItem(item.id, `${opt.key}Qty`, e.target.value === '' ? '' : Number(e.target.value))}
+                          onChange={(e) => { const v = e.target.value; if (v === '' || /^\d+$/.test(v)) updateItem(item.id, `${opt.key}Qty`, v === '' ? '' : Number(v)); }}
                         />
                         <span style={{ fontSize: '0.85rem', color: '#9ca3af', flexShrink: 0 }}>шт</span>
                       </>
@@ -629,7 +657,7 @@ export default function App() {
             <div className="slider-info" style={{ alignItems: 'center' }}>
               <span>Удаленность объекта (доставка)</span>
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                <input type="text" inputMode="numeric" className="input" style={{ width: '80px', padding: '0.4rem', textAlign: 'center' }} value={deliveryDistance} onChange={(e) => setDeliveryDistance(e.target.value === '' ? '' : Number(e.target.value))} />
+                <input type="text" inputMode="numeric" className="input" style={{ width: '80px', padding: '0.4rem', textAlign: 'center' }} value={deliveryDistance} onChange={(e) => { const v = e.target.value; if (v === '' || /^\d+$/.test(v)) setDeliveryDistance(v === '' ? '' : Number(v)); }} />
                 <span>км</span>
               </div>
             </div>
@@ -686,7 +714,7 @@ export default function App() {
               <path d="M21.44 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/>
             </svg>
             <span>Прикрепить файлы</span>
-            <span className="attach-hint">чертёж, фото, PDF, AutoCAD — до 20 МБ суммарно</span>
+            <span className="attach-hint">чертёж, фото, PDF, AutoCAD — до 10 МБ суммарно</span>
           </button>
           <input
             ref={fileInputRef}

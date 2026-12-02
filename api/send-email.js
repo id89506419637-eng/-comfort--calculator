@@ -117,6 +117,24 @@ export default async function handler(req, res) {
     }
 
     const anyOk = results.resend === 'OK' || results.smtp === 'OK';
+
+    // Файлы — только транзит до письма: после успешной отправки удаляем
+    // из Storage, чтобы клиентские данные не накапливались в облаке.
+    if (anyOk && serviceKey && orderAttachments.length > 0) {
+      await Promise.allSettled(
+        orderAttachments
+          .filter((att) => att?.path && !att.path.includes('..'))
+          .map((att) =>
+            fetch(`${supabaseUrl}/storage/v1/object/order-attachments/${att.path}`, {
+              method: 'DELETE',
+              headers: { Authorization: `Bearer ${serviceKey}`, apikey: serviceKey },
+            }).then((r) => {
+              if (!r.ok) console.warn('Storage cleanup failed:', att.path, r.status);
+            })
+          )
+      );
+    }
+
     return res.status(anyOk ? 200 : 500).json({ ok: anyOk, results });
   } catch (e) {
     console.error('Error:', e.message);

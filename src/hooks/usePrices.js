@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '../supabase.js';
+import { IS_PHP } from '../config.js';
 
 const DEFAULT_PRICES = {
   cold_alu_partition: 10000,
@@ -29,6 +30,17 @@ export default function usePrices() {
 
     async function fetchPrices() {
       try {
+        if (IS_PHP) {
+          const res = await fetch('api/prices.php');
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          if (!cancelled && data && typeof data === 'object') {
+            const fetched = {};
+            Object.entries(data).forEach(([k, v]) => { fetched[k] = Number(v); });
+            setPrices((prev) => ({ ...prev, ...fetched }));
+          }
+          return;
+        }
         const { data, error } = await supabase.from('prices').select('key, value');
         if (error) throw error;
         if (!cancelled && data && data.length > 0) {
